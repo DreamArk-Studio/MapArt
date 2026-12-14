@@ -1,7 +1,9 @@
 package com.mapart.manager;
 
 import java.io.*;
-import java.util.HashMap;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.Map;
 
 /**
@@ -10,7 +12,7 @@ import java.util.Map;
 public class MapDataStore {
 
     private final File dataDirectory;
-    private final Map<Integer, byte[]> cache = new HashMap<>();
+    private final Map<Integer, byte[]> cache = new ConcurrentHashMap<>();
 
     public MapDataStore(File dataDirectory) {
         this.dataDirectory = dataDirectory;
@@ -22,13 +24,16 @@ public class MapDataStore {
     /**
      * 保存地图数据到磁盘
      */
-    public void saveMapData(int mapId, byte[] data) {
-        cache.put(mapId, data);
-        File file = new File(dataDirectory, mapId + ".dat");
-        try (FileOutputStream fos = new FileOutputStream(file)) {
-            fos.write(data);
-        } catch (IOException e) {
-            // ignore
+    public void saveMapData(int mapId, byte[] data) throws IOException {
+        var folder = dataDirectory.toPath();
+        Files.createDirectories(folder);
+        var pending = Files.createTempFile(folder, Integer.toString(mapId) + "-", ".tmp");
+        try {
+            Files.write(pending, data);
+            Files.move(pending, folder.resolve(mapId + ".dat"), StandardCopyOption.REPLACE_EXISTING);
+            cache.put(mapId, data);
+        } finally {
+            Files.deleteIfExists(pending);
         }
     }
 

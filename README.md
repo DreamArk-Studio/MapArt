@@ -12,7 +12,7 @@
 
 ## 安装方法
 
-1. 将 `MapArt-1.1.2.jar` 放入服务器的 `plugins` 目录
+1. 从 [GitHub 最新 Release](https://github.com/DreamArk-Studio/MapArt/releases/latest) 的 Assets 下载 `MapArt-<版本>.jar`，放入服务器的 `plugins` 目录（升级时移除旧版 JAR）
 2. 重启服务器
 3. 玩家通过 `/mapart upload` 上传图片（默认保存到 `plugins/MapArt/images/<玩家UUID>/`）
 4. 或手动将图片放入 `plugins/MapArt/images/` 目录
@@ -160,7 +160,7 @@ web-server:
 mvn clean package
 ```
 
-构建产物位于 `target/MapArt-1.1.2.jar`
+构建产物位于 `target/MapArt-<版本>.jar`。也可在 [GitHub Actions](https://github.com/DreamArk-Studio/MapArt/actions) 下载构建产物。
 
 ## 依赖
 

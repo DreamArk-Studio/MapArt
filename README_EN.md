@@ -12,7 +12,7 @@ A map art plugin for Purpur/Paper servers that allows players to convert custom 
 
 ## Installation
 
-1. Place `MapArt-1.1.2.jar` into your server's `plugins` directory
+1. Download `MapArt-<version>.jar` from the Assets section of the [latest GitHub release](https://github.com/DreamArk-Studio/MapArt/releases/latest) and put it in your server's `plugins` directory (remove the old JAR when upgrading).
 2. Restart the server
 3. Players use `/mapart upload` to upload images (saved to `plugins/MapArt/images/<playerUUID>/`)
 4. Or manually place images into `plugins/MapArt/images/` directory
@@ -160,7 +160,7 @@ Then set up port forwarding: external `8080` → internal server `8080`.
 mvn clean package
 ```
 
-Build output is located at `target/MapArt-1.1.2.jar`
+Build output is at `target/MapArt-<version>.jar`. You can also download build artifacts from [GitHub Actions](https://github.com/DreamArk-Studio/MapArt/actions).
 
 ## Dependencies
 

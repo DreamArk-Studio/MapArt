@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{title}}</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .container {
+    background: white;
+    border-radius: 16px;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.2);
+    max-width: 500px;
+    width: 100%;
+    padding: 40px;
+  }
+  h1 { color: #333; font-size: 24px; margin-bottom: 8px; text-align: center; }
+  .subtitle { color: #666; text-align: center; margin-bottom: 30px; font-size: 14px; }
+  .message {
+    padding: 12px 16px;
+    border-radius: 8px;
+    margin-bottom: 20px;
+    font-size: 14px;
+    border: 1px solid transparent;
+  }
+  .message.success { background: #e8f7ef; color: #0d7c4a; border-color: #b4e0c8; }
+  .message.error { background: #fdecea; color: #b42318; border-color: #f2c0bb; }
+  .upload-box {
+    border: 2px dashed #c5c8d0;
+    border-radius: 12px;
+    padding: 48px 24px;
+    text-align: center;
+    cursor: pointer;
+    transition: all .2s;
+    background: #fafbff;
+    margin-bottom: 20px;
+  }
+  .upload-box:hover, .upload-box.drag {
+    border-color: #667eea;
+    background: #f2f4ff;
+  }
+  .upload-box.selected {
+    border-color: #0d7c4a;
+    border-style: solid;
+    background: #e8f7ef;
+  }
+  .upload-icon { font-size: 48px; margin-bottom: 12px; }
+  .upload-text { font-size: 16px; color: #333; margin-bottom: 6px; font-weight: 500; }
+  .upload-hint { font-size: 12px; color: #999; }
+  .file-info {
+    display: none;
+    margin-top: 14px;
+    padding: 10px 14px;
+    background: #fff;
+    border-radius: 8px;
+    border: 1px solid #b4e0c8;
+    font-size: 13px;
+    color: #333;
+    text-align: left;
+  }
+  .file-info .file-name { font-weight: 600; color: #0d7c4a; word-break: break-all; }
+  .file-info .file-meta { color: #888; margin-top: 4px; }
+  .file-preview {
+    max-width: 100%;
+    max-height: 160px;
+    border-radius: 6px;
+    margin-top: 8px;
+  }
+  #fileInput { display: none; }
+  .submit-btn {
+    width: 100%;
+    padding: 14px 20px;
+    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    color: white;
+    border: none;
+    border-radius: 10px;
+    font-size: 15px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: transform .1s;
+  }
+  .submit-btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 8px 20px rgba(102,126,234,0.3); }
+  .submit-btn:disabled { opacity: .6; cursor: not-allowed; }
+  .footer { text-align: center; color: #aaa; font-size: 12px; margin-top: 28px; }
+  .loader {
+    display: inline-block;
+    width: 14px; height: 14px;
+    border: 2px solid #fff;
+    border-top-color: transparent;
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+    margin-right: 8px;
+    vertical-align: -2px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div class="container">
+    <h1>{{title}}</h1>
+    <p class="subtitle">{{subtitle}}</p>
+    {{#if message}}
+    <div class="message {{messageClass}}">{{message}}</div>
+    {{/if}}
+    <form id="uploadForm" action="{{uploadEndpoint}}" method="POST" enctype="multipart/form-data">
+      <input type="hidden" name="token" value="{{token}}">
+      <div id="drop" class="upload-box">
+        <div class="upload-icon">📸</div>
+        <div class="upload-text">{{dropText}}</div>
+        <div class="upload-hint">{{dropHint}}</div>
+        <input type="file" id="fileInput" name="file" accept="image/png,image/jpeg,image/gif,image/bmp,image/webp">
+        <div id="fileInfo" class="file-info">
+          <div class="file-name" id="fileName"></div>
+          <div class="file-meta" id="fileMeta"></div>
+          <img id="filePreview" class="file-preview" style="display:none" alt="preview">
+        </div>
+      </div>
+      <button type="submit" id="submitBtn" class="submit-btn" disabled>{{uploadBtn}}</button>
+    </form>
+    <p class="footer">{{footer}}</p>
+  </div>
+<script>
+(function(){
+  var drop = document.getElementById('drop');
+  var fileInput = document.getElementById('fileInput');
+  var form = document.getElementById('uploadForm');
+  var btn = document.getElementById('submitBtn');
+  var fileInfo = document.getElementById('fileInfo');
+  var fileName = document.getElementById('fileName');
+  var fileMeta = document.getElementById('fileMeta');
+  var filePreview = document.getElementById('filePreview');
+
+  drop.addEventListener('click', function(){ fileInput.click(); });
+  drop.addEventListener('dragover', function(e){ e.preventDefault(); drop.classList.add('drag'); });
+  drop.addEventListener('dragleave', function(){ drop.classList.remove('drag'); });
+  drop.addEventListener('drop', function(e){
+    e.preventDefault(); drop.classList.remove('drag');
+    if (e.dataTransfer.files && e.dataTransfer.files.length) {
+      fileInput.files = e.dataTransfer.files;
+      updateButton();
+    }
+  });
+  fileInput.addEventListener('change', updateButton);
+
+  function formatSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / 1048576).toFixed(1) + ' MB';
+  }
+
+  function showFileInfo(f) {
+    drop.classList.add('selected');
+    fileInfo.style.display = 'block';
+    fileName.textContent = f.name;
+    fileMeta.textContent = formatSize(f.size) + ' · ' + (f.type || 'unknown');
+    // 图片预览
+    if (window.URL && window.URL.createObjectURL) {
+      try {
+        var url = URL.createObjectURL(f);
+        filePreview.src = url;
+        filePreview.style.display = 'block';
+        filePreview.onload = function(){ URL.revokeObjectURL(url); };
+      } catch(e) { filePreview.style.display = 'none'; }
+    }
+  }
+
+  function clearFileInfo() {
+    drop.classList.remove('selected');
+    fileInfo.style.display = 'none';
+    filePreview.style.display = 'none';
+    filePreview.src = '';
+  }
+
+  function updateButton(){
+    if (!fileInput.files || !fileInput.files.length) {
+      btn.disabled = true;
+      clearFileInfo();
+      return;
+    }
+    var f = fileInput.files[0];
+    var maxBytes = 10 * 1024 * 1024;
+    if (f.size > maxBytes) {
+      alert('{{alertFileTooLarge}}');
+      fileInput.value = '';
+      btn.disabled = true;
+      clearFileInfo();
+      return;
+    }
+    var allow = ['image/png','image/jpeg','image/gif','image/bmp','image/webp'];
+    if (allow.indexOf(f.type) === -1) {
+      alert('{{alertInvalidType}}');
+      fileInput.value = '';
+      btn.disabled = true;
+      clearFileInfo();
+      return;
+    }
+    btn.disabled = false;
+    showFileInfo(f);
+  }
+  form.addEventListener('submit', function(e){
+    var f = fileInput.files[0];
+    if (!f) return;
+    var maxBytes = 10 * 1024 * 1024;
+    if (f.size > maxBytes) { e.preventDefault(); alert('{{alertFileTooLarge}}'); return; }
+    var allow = ['image/png','image/jpeg','image/gif','image/bmp','image/webp'];
+    if (allow.indexOf(f.type) === -1) { e.preventDefault(); alert('{{alertInvalidType}}'); return; }
+    btn.disabled = true;
+    btn.innerHTML = '<span class="loader"></span>{{uploading}}';
+  });
+})();
+</script>
+</body>
+</html>

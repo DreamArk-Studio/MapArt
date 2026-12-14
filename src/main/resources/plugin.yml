@@ -1,15 +1,20 @@
 name: MapArt
-version: '1.1.2'
+version: '1.2.0'
 main: com.mapart.MapArtPlugin
 api-version: '1.21'
 author: MapArt
 description: A map art plugin for Purpur/Paper servers
 folia-supported: true
+softdepend:
+  - PlaceholderAPI
+  - Vault
+  - PlayerPoints
+  - LuckPerms
 
 commands:
   mapart:
     description: Main command for MapArt
-    usage: /<command> [apply|clear|info]
+    usage: /<command> [apply|clear|info|list|gui|upload|reload|clearall|search]
     permission: mapart.use
     aliases: [ma]
 

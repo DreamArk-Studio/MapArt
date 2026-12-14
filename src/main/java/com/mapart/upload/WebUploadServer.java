@@ -7,7 +7,8 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import javax.imageio.ImageIO;
-import java.awt.image.BufferedImage;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 import java.io.*;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
@@ -22,6 +23,7 @@ import java.util.*;
 
 public class WebUploadServer {
 
+    private static final int MAX_REQUEST_BYTES = 20 * 1024 * 1024;
     private static final Set<String> ALLOWED_EXTENSIONS = Set.of("png", "jpg", "jpeg", "gif", "bmp", "webp");
     private static final byte[][] MAGIC_BYTES = {
         {(byte) 0x89, 0x50, 0x4E, 0x47},           // PNG
@@ -36,23 +38,37 @@ public class WebUploadServer {
     private final MapArtPlugin plugin;
     private final UploadTokenManager tokenManager;
     private HttpServer server;
+    private String bindHost;
+    private int bindPort;
+    private volatile MessageManager messageManagerSnapshot;
 
     public WebUploadServer(MapArtPlugin plugin, UploadTokenManager tokenManager) {
         this.plugin = plugin;
         this.tokenManager = tokenManager;
+        this.messageManagerSnapshot = plugin.getMessageManager();
     }
 
-    public void start() throws IOException {
-        PluginConfig cfg = plugin.getPluginConfig();
+    public boolean isRunning() { return server != null; }
+
+    public void start(PluginConfig cfg, MessageManager messages) throws IOException {
         if (!cfg.isWebServerEnabled()) return;
 
         String host = cfg.getWebServerHost();
         int port = cfg.getWebServerPort();
+        this.bindHost = host;
+        this.bindPort = port;
+        this.messageManagerSnapshot = messages;
         InetSocketAddress addr = new InetSocketAddress(host, port);
-        server = HttpServer.create(addr, 0);
-        server.createContext("/upload", this::handleUpload);
-        server.setExecutor(null);
-        server.start();
+        HttpServer next = HttpServer.create(addr, 0);
+        try {
+            next.createContext("/upload", this::handleUpload);
+            next.setExecutor(null);
+            next.start();
+            server = next;
+        } catch (RuntimeException e) {
+            next.stop(0);
+            throw e;
+        }
         plugin.getLogger().info("Web upload server started on " + host + ":" + port);
     }
 
@@ -60,7 +76,28 @@ public class WebUploadServer {
         if (server != null) {
             server.stop(0);
             plugin.getLogger().info("Web upload server stopped");
+            server = null;
         }
+    }
+
+    /** 当前绑定的端口（-1 表示未启动） */
+    public int getPort() {
+        return server == null ? -1 : bindPort;
+    }
+
+    /** 当前绑定的主机地址 */
+    public String getHost() {
+        return bindHost;
+    }
+
+    /** reload 时刷新 MessageManager 快照，保证下一次请求用新消息 */
+    public void refreshMessageManager() {
+        this.messageManagerSnapshot = plugin.getMessageManager();
+    }
+
+    private MessageManager msg() {
+        MessageManager s = messageManagerSnapshot;
+        return s != null ? s : plugin.getMessageManager();
     }
 
     private void handleUpload(HttpExchange exchange) {
@@ -93,19 +130,19 @@ public class WebUploadServer {
             token = params.getOrDefault("token", "");
             String msg = params.getOrDefault("msg", "");
             if ("success".equals(msg)) {
-                message = plugin.getMessageManager().get("web.success");
+                message = msg().get("web.success");
                 messageType = "success";
             } else if ("invalid".equals(msg)) {
-                message = plugin.getMessageManager().get("web.invalid_token");
+                message = msg().get("web.invalid_token");
                 messageType = "error";
             } else if ("type".equals(msg)) {
-                message = plugin.getMessageManager().get("web.invalid_type");
+                message = msg().get("web.invalid_type");
                 messageType = "error";
             } else if ("size".equals(msg)) {
-                message = plugin.getMessageManager().get("web.size_exceeded");
+                message = msg().get("web.size_exceeded");
                 messageType = "error";
             } else if ("virus".equals(msg)) {
-                message = plugin.getMessageManager().get("web.virus_detected");
+                message = msg().get("web.virus_detected");
                 messageType = "error";
             }
         }
@@ -116,6 +153,35 @@ public class WebUploadServer {
         exchange.sendResponseHeaders(200, bytes.length);
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(bytes);
+        }
+    }
+
+    private static void rejectOversize(HttpExchange exchange) throws IOException {
+        exchange.getResponseHeaders().set("Connection", "close");
+        try {
+            exchange.sendResponseHeaders(413, -1);
+        } finally {
+            exchange.close();
+        }
+    }
+
+    private static String validateImage(byte[] bytes, PluginConfig config) {
+        try (var stream = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(stream);
+            if (!readers.hasNext()) return "virus";
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(stream, true, true);
+                int width = reader.getWidth(0);
+                int height = reader.getHeight(0);
+                if (width <= 0 || height <= 0) return "virus";
+                if (width > config.getMaxImageWidth() || height > config.getMaxImageHeight()) return "size";
+                return reader.read(0) == null ? "virus" : null;
+            } finally {
+                reader.dispose();
+            }
+        } catch (IOException | RuntimeException e) {
+            return "virus";
         }
     }
 
@@ -132,9 +198,33 @@ public class WebUploadServer {
             return;
         }
 
+        String length = exchange.getRequestHeaders().getFirst("Content-Length");
+        if (length != null) {
+            try {
+                long declared = Long.parseLong(length);
+                if (declared < 0) {
+                    exchange.sendResponseHeaders(400, -1);
+                    exchange.close();
+                    return;
+                }
+                if (declared > MAX_REQUEST_BYTES) {
+                    rejectOversize(exchange);
+                    return;
+                }
+            } catch (NumberFormatException e) {
+                exchange.sendResponseHeaders(400, -1);
+                exchange.close();
+                return;
+            }
+        }
+
         byte[] body;
         try (InputStream is = exchange.getRequestBody()) {
-            body = is.readAllBytes();
+            body = is.readNBytes(MAX_REQUEST_BYTES + 1);
+            if (body.length > MAX_REQUEST_BYTES) {
+                rejectOversize(exchange);
+                return;
+            }
         }
 
         Map<String, Part> parts = parseMultipart(body, boundary);
@@ -169,18 +259,10 @@ public class WebUploadServer {
             return;
         }
 
-        try (ByteArrayInputStream bais = new ByteArrayInputStream(filePart.data)) {
-            BufferedImage img = ImageIO.read(bais);
-            if (img == null) {
-                redirectWithToken(exchange, token, "virus");
-                return;
-            }
-            int maxW = plugin.getPluginConfig().getMaxImageWidth();
-            int maxH = plugin.getPluginConfig().getMaxImageHeight();
-            if (img.getWidth() > maxW || img.getHeight() > maxH) {
-                redirectWithToken(exchange, token, "size");
-                return;
-            }
+        String invalidImage = validateImage(filePart.data, plugin.getPluginConfig());
+        if (invalidImage != null) {
+            redirectWithToken(exchange, token, invalidImage);
+            return;
         }
 
         String safeName = System.currentTimeMillis() + "." + ext;
@@ -351,15 +433,123 @@ public class WebUploadServer {
     }
 
     private String buildUploadPage(String token, String message, String messageType) {
+        PluginConfig cfg = plugin.getPluginConfig();
+        String baseUrl = cfg.getWebPublicUrl();
+        MessageManager mm = msg();
+        String template = loadUploadTemplate();
+        if (template == null) {
+            // fallback 到硬编码，保证不会空指针
+            return buildUploadPageFallback(token, message, messageType);
+        }
+
+        // 消息块：{{#if message}}...{{/if}} → 有 message 就展示 div，没消息就移除
+        String messageBlock;
+        String messageClass = "success".equals(messageType) ? "success" : "error";
+        if (message == null || message.isEmpty()) {
+            messageBlock = "";
+        } else {
+            messageBlock = "<div class=\"message " + messageClass + "\">" + escapeHtml(message) + "</div>";
+        }
+        // 去除 if 块，把位置替换为真正的 div
+        String ifRegex = "\\{\\{#if message\\}\\}.*?\\{\\{/if\\}\\}";
+        // 需要处理跨行的 if，用 DOTALL。Java String#replaceAll 不支持 flag，我用 (?s)
+        template = template.replaceAll("(?s)" + ifRegex, java.util.regex.Matcher.quoteReplacement(messageBlock));
+
+        // 剩余占位符
+        return template
+                .replace("{{title}}", escapeAttr(mm.get("web.title")))
+                .replace("{{subtitle}}", escapeHtml(mm.get("web.subtitle")))
+                .replace("{{dropText}}", escapeHtml(mm.get("web.drop_text")))
+                .replace("{{dropHint}}", escapeHtml(mm.get("web.drop_hint")))
+                .replace("{{uploadBtn}}", escapeHtml(mm.get("web.upload_btn")))
+                .replace("{{uploading}}", escapeHtml(mm.get("web.uploading")))
+                .replace("{{footer}}", escapeHtml(mm.get("web.footer")))
+                .replace("{{success}}", escapeHtml(mm.get("web.success")))
+                .replace("{{invalidToken}}", escapeHtml(mm.get("web.invalid_token")))
+                .replace("{{invalidType}}", escapeHtml(mm.get("web.invalid_type")))
+                .replace("{{sizeExceeded}}", escapeHtml(mm.get("web.size_exceeded")))
+                .replace("{{virusDetected}}", escapeHtml(mm.get("web.virus_detected")))
+                .replace("{{alertInvalidType}}", escapeJs(mm.get("web.alert_invalid_type")))
+                .replace("{{alertFileTooLarge}}", escapeJs(mm.get("web.alert_file_too_large")))
+                .replace("{{uploadEndpoint}}", escapeAttr(baseUrl + "/upload"))
+                .replace("{{token}}", escapeAttr(token));
+    }
+
+    /** 加载用户自定义或内置的上传页 HTML 模板（找不到返回 null） */
+    private String loadUploadTemplate() {
+        PluginConfig cfg = plugin.getPluginConfig();
+        String custom = cfg.getCustomUploadPage();
+        if (custom != null && !custom.isEmpty()) {
+            File f = new File(custom);
+            if (!f.isAbsolute()) f = new File(plugin.getDataFolder(), custom);
+            String s = readFileIfExists(f);
+            if (s != null) return s;
+            plugin.getLogger().warning("custom-upload-page not found: " + f.getAbsolutePath());
+        }
+        // 从 jar 资源读
+        try (InputStream in = plugin.getResource("web/upload.html")) {
+            if (in == null) return null;
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String readFileIfExists(File f) {
+        if (f == null || !f.isFile()) return null;
+        try {
+            return Files.readString(f.toPath(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String escapeHtml(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '<':  sb.append("&lt;"); break;
+                case '>':  sb.append("&gt;"); break;
+                case '&':  sb.append("&amp;"); break;
+                case '"':  sb.append("&quot;"); break;
+                case '\'': sb.append("&#39;"); break;
+                default:   sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+    private static String escapeAttr(String s) { return escapeHtml(s); }
+    private static String escapeJs(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\'': sb.append("\\'"); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '"':  sb.append("\\\""); break;
+                default:
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** 旧的硬编码 HTML（兜底，防止资源丢失时空白页面） */
+    private String buildUploadPageFallback(String token, String message, String messageType) {
         String baseUrl = plugin.getPluginConfig().getWebPublicUrl();
-        MessageManager mm = plugin.getMessageManager();
+        MessageManager mm = msg();
         String msgHtml = "";
         if (!message.isEmpty()) {
             String color = "success".equals(messageType) ? "#4CAF50" : "#f44336";
             msgHtml = "<div style='padding:16px;margin-bottom:20px;background:" + color + ";color:#fff;border-radius:8px;font-size:16px;'>"
                     + message + "</div>";
         }
-
         return "<!DOCTYPE html>"
                 + "<html lang='zh-CN'><head><meta charset='UTF-8'>"
                 + "<meta name='viewport' content='width=device-width, initial-scale=1.0'>"
@@ -371,25 +561,12 @@ public class WebUploadServer {
                 + "h1{text-align:center;font-size:26px;margin-bottom:6px;letter-spacing:0.5px;}"
                 + ".subtitle{text-align:center;color:rgba(255,255,255,0.6);margin-bottom:26px;font-size:14px;}"
                 + ".drop-zone{position:relative;border:2px dashed rgba(255,255,255,0.25);border-radius:14px;padding:36px 20px;text-align:center;cursor:pointer;transition:all 0.3s ease;margin-bottom:18px;background:rgba(255,255,255,0.03);}"
-                + ".drop-zone::before{content:'';position:absolute;inset:-2px;border-radius:16px;background:conic-gradient(from 180deg,transparent,rgba(76,175,80,0.25),transparent);filter:blur(14px);z-index:-1;opacity:0;transition:opacity 0.3s ease;}"
-                + ".drop-zone:hover::before,.drop-zone.dragover::before{opacity:1;}"
-                + ".drop-zone:hover,.drop-zone.dragover{border-color:#66bb6a;background:rgba(76,175,80,0.08);transform:translateY(-1px);}"
                 + ".drop-zone-icon{font-size:44px;margin-bottom:10px;opacity:0.75;}"
                 + ".drop-zone-text{font-size:15px;color:rgba(255,255,255,0.85);}"
                 + ".drop-zone-hint{font-size:12px;color:rgba(255,255,255,0.45);margin-top:8px;}"
-                + ".file-info{display:none;padding:12px 14px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.08);border-radius:10px;margin-bottom:18px;font-size:14px;}"
-                + ".file-info.show{display:flex;align-items:center;gap:12px;}"
-                + ".file-info .name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}"
-                + ".file-info .size{color:rgba(255,255,255,0.5);font-size:12px;}"
-                + ".file-info .remove{cursor:pointer;color:#ef5350;font-size:20px;line-height:1;}"
-                + "button{width:100%;padding:13px;border:none;border-radius:10px;font-size:15px;cursor:pointer;transition:all 0.2s ease;font-weight:600;}"
-                + "button.upload-btn{background:linear-gradient(135deg,#43a047,#66bb6a);color:#fff;box-shadow:0 6px 18px rgba(76,175,80,0.35);}"
-                + "button.upload-btn:hover{filter:brightness(1.05);transform:translateY(-1px);}"
-                + "button.upload-btn:disabled{background:rgba(76,175,80,0.25);box-shadow:none;cursor:not-allowed;transform:none;}"
-                + ".loading{display:none;text-align:center;margin-top:18px;}"
-                + ".loading.show{display:block;}"
-                + ".spinner{width:36px;height:36px;border:3px solid rgba(255,255,255,0.12);border-top-color:#66bb6a;border-radius:50%;animation:spin 0.8s linear infinite;margin:0 auto 10px;}"
-                + "@keyframes spin{to{transform:rotate(360deg)}}"
+                + "button{width:100%;padding:13px;border:none;border-radius:10px;font-size:15px;cursor:pointer;font-weight:600;}"
+                + "button.upload-btn{background:linear-gradient(135deg,#43a047,#66bb6a);color:#fff;}"
+                + "button.upload-btn:disabled{background:rgba(76,175,80,0.25);cursor:not-allowed;}"
                 + ".footer{text-align:center;margin-top:22px;font-size:12px;color:rgba(255,255,255,0.3);}"
                 + "input[type=file]{display:none;}"
                 + "</style></head><body>"
@@ -398,43 +575,31 @@ public class WebUploadServer {
                 + "<p class='subtitle'>" + mm.get("web.subtitle") + "</p>"
                 + msgHtml
                 + "<form id='uploadForm' enctype='multipart/form-data' method='post' action='" + baseUrl + "/upload'>"
-                + "<input type='hidden' name='token' value='" + token + "'>"
+                + "<input type='hidden' name='token' value='" + escapeAttr(token) + "'>"
                 + "<div class='drop-zone' id='dropZone' onclick='document.getElementById(\"fileInput\").click()'>"
                 + "<div class='drop-zone-icon'>📁</div>"
                 + "<div class='drop-zone-text'>" + mm.get("web.drop_text") + "</div>"
                 + "<div class='drop-zone-hint'>" + mm.get("web.drop_hint") + "</div>"
                 + "</div>"
                 + "<input type='file' id='fileInput' name='file' accept='image/png,image/jpeg,image/gif,image/bmp,image/webp'>"
-                + "<div class='file-info' id='fileInfo'>"
-                + "<span class='name' id='fileName'></span>"
-                + "<span class='size' id='fileSize'></span>"
-                + "<span class='remove' onclick='removeFile()'>×</span>"
-                + "</div>"
                 + "<button type='submit' class='upload-btn' id='submitBtn' disabled>" + mm.get("web.upload_btn") + "</button>"
                 + "</form>"
-                + "<div class='loading' id='loading'>"
-                + "<div class='spinner'></div>"
-                + "<span>" + mm.get("web.uploading") + "</span>"
-                + "</div>"
                 + "<div class='footer'>" + mm.get("web.footer") + "</div>"
                 + "</div>"
                 + "<script>"
                 + "const dropZone=document.getElementById('dropZone');const fileInput=document.getElementById('fileInput');"
-                + "const fileInfo=document.getElementById('fileInfo');const fileName=document.getElementById('fileName');"
-                + "const fileSize=document.getElementById('fileSize');const submitBtn=document.getElementById('submitBtn');"
-                + "const form=document.getElementById('uploadForm');const loading=document.getElementById('loading');"
-                + "let selectedFile=null;"
-                + "fileInput.addEventListener('change',function(){selectFile(this.files[0])});"
-                + "dropZone.addEventListener('dragover',function(e){e.preventDefault();this.classList.add('dragover')});"
-                + "dropZone.addEventListener('dragleave',function(){this.classList.remove('dragover')});"
-                + "dropZone.addEventListener('drop',function(e){e.preventDefault();this.classList.remove('dragover');const f=e.dataTransfer.files[0];if(f){selectFile(f);fileInput.files=e.dataTransfer.files;}});"
-                + "function selectFile(f){if(!f){return}selectedFile=f;const validTypes=['image/png','image/jpeg','image/gif','image/bmp','image/webp'];"
-                + "if(!validTypes.includes(f.type)){alert('" + mm.get("web.alert_invalid_type") + "');return;}"
-                + "if(f.size>10*1024*1024){alert('" + mm.get("web.alert_file_too_large") + "');return;}"
-                + "fileName.textContent=f.name;const sizes=['B','KB','MB'];let i=0;let sz=f.size;while(sz>=1024&&i<2){sz/=1024;i++}fileSize.textContent=sz.toFixed(1)+sizes[i];"
-                + "fileInfo.classList.add('show');submitBtn.disabled=false;}"
-                + "function removeFile(){selectedFile=null;fileInput.value='';fileInfo.classList.remove('show');submitBtn.disabled=true;}"
-                + "form.addEventListener('submit',function(){loading.classList.add('show');submitBtn.disabled=true;});"
+                + "const submitBtn=document.getElementById('submitBtn');const form=document.getElementById('uploadForm');"
+                + "fileInput.addEventListener('change',function(){updateBtn()});"
+                + "dropZone.addEventListener('dragover',function(e){e.preventDefault();this.style.borderColor='#66bb6a'});"
+                + "dropZone.addEventListener('dragleave',function(){this.style.borderColor=''});"
+                + "dropZone.addEventListener('drop',function(e){e.preventDefault();this.style.borderColor='';if(e.dataTransfer.files[0]){fileInput.files=e.dataTransfer.files;updateBtn();}});"
+                + "function updateBtn(){if(!fileInput.files||!fileInput.files.length){submitBtn.disabled=true;return;}"
+                + "const f=fileInput.files[0];"
+                + "const valid=['image/png','image/jpeg','image/gif','image/bmp','image/webp'];"
+                + "if(valid.indexOf(f.type)===-1){alert('" + escapeJs(mm.get("web.alert_invalid_type")) + "');fileInput.value='';submitBtn.disabled=true;return;}"
+                + "if(f.size>10*1024*1024){alert('" + escapeJs(mm.get("web.alert_file_too_large")) + "');fileInput.value='';submitBtn.disabled=true;return;}"
+                + "submitBtn.disabled=false;}"
+                + "form.addEventListener('submit',function(){submitBtn.disabled=true;});"
                 + "</script></body></html>";
     }
 
