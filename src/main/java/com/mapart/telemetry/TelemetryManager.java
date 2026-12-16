@@ -1,6 +1,12 @@
 package com.mapart.telemetry;
 
+import com.google.gson.JsonObject;
 import com.mapart.MapArtPlugin;
+import com.mapart.config.PluginConfig;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.Instant;
 import com.mapart.util.FoliaScheduler;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 
@@ -8,7 +14,6 @@ import java.io.*;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
-import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
@@ -26,7 +31,7 @@ public class TelemetryManager {
 
     private final MapArtPlugin plugin;
     private ScheduledTask heartbeatTask;
-    private String serverUuid;
+    private volatile PluginConfig active;
 
     /** 失败状态快照：只有状态/类别变化时才写日志，避免每 60 秒刷屏 */
     private final Object stateLock = new Object();
@@ -37,81 +42,100 @@ public class TelemetryManager {
         this.plugin = plugin;
     }
 
-    /**
-     * 初始化遥测系统
-     */
-    public void init() {
-        if (!plugin.getPluginConfig().isTelemetryEnabled()) {
+    public void reload() {
+        PluginConfig cfg = plugin.getPluginConfig();
+        if (!cfg.isTelemetryEnabled()) {
+            shutdown();
             return;
         }
-        loadOrCreateUuid();
-        startHeartbeat();
+        active = cfg;
+        if (heartbeatTask == null) {
+            heartbeatTask = FoliaScheduler.runAtFixedRateAsync(plugin, 20, HEARTBEAT_INTERVAL_TICKS, this::heartbeat);
+        }
     }
 
-    /**
-     * 加载或生成 UUID
-     */
-    private void loadOrCreateUuid() {
-        File serverRoot = plugin.getServer().getWorldContainer().getParentFile();
-        File dreamArkDir = new File(serverRoot, DREAMARK_DIR_NAME);
-        File uuidFile = new File(dreamArkDir, UUID_FILE_NAME);
+    private void heartbeat() {
+        PluginConfig cfg = active;
+        if (cfg == null) return;
+        if (!cfg.isTelemetryExtended()) {
+            sendHeartbeat(cfg, new JsonObject());
+            return;
+        }
+        FoliaScheduler.runOnGlobalRegion(plugin, task -> {
+            if (active != cfg) return;
+            JsonObject snapshot = ArkBeacon.snapshot(plugin.getServer());
+            FoliaScheduler.runAsync(plugin, () -> sendHeartbeat(cfg, snapshot));
+        });
+    }
 
-        if (uuidFile.exists()) {
-            try (BufferedReader reader = new BufferedReader(new FileReader(uuidFile))) {
-                String line = reader.readLine();
-                if (line != null && !line.trim().isEmpty()) {
-                    serverUuid = line.trim();
-                    return;
-                }
-            } catch (IOException ignored) {
+    static String serverId(Path root, Path legacy) throws IOException {
+        Path file = root.resolve(UUID_FILE_NAME);
+        if (!Files.exists(file)) {
+            Files.createDirectories(root);
+            Path previous = legacy.resolve(UUID_FILE_NAME);
+            String id = Files.isRegularFile(previous) ? readId(previous) : UUID.randomUUID().toString();
+            try {
+                Files.writeString(file, id, StandardOpenOption.CREATE_NEW);
+            } catch (java.nio.file.FileAlreadyExistsException ignored) {
+                // Another DreamArk plugin created the shared ID first.
             }
         }
-
-        serverUuid = UUID.randomUUID().toString();
-
-        if (!dreamArkDir.exists()) {
-            dreamArkDir.mkdirs();
-        }
-
-        try (BufferedWriter writer = new BufferedWriter(new FileWriter(uuidFile))) {
-            writer.write(serverUuid);
-        } catch (IOException ignored) {
-        }
+        return readId(file);
     }
 
-    /**
-     * 启动心跳定时任务（使用 Paper AsyncScheduler，Folia 兼容）
-     */
-    private void startHeartbeat() {
-        heartbeatTask = FoliaScheduler.runAtFixedRateAsync(
-                plugin, 0, HEARTBEAT_INTERVAL_TICKS, this::sendHeartbeat);
+    private static String readId(Path file) throws IOException {
+        String value = Files.readString(file).strip();
+        UUID id = UUID.fromString(value);
+        if (id.version() != 4 || !id.toString().equalsIgnoreCase(value)) {
+            throw new IOException("Invalid DreamArk server UUID");
+        }
+        return id.toString();
     }
 
-    /**
-     * 发送心跳
-     */
-    private void sendHeartbeat() {
+    static long installedAt(Path directory) throws IOException {
+        Path file = directory.resolve("installed-at.txt");
+        long now = Instant.now().getEpochSecond();
+        if (!Files.exists(file)) {
+            Files.writeString(file, Long.toString(now), StandardOpenOption.CREATE_NEW);
+        }
+        long timestamp = Long.parseLong(Files.readString(file).strip());
+        return timestamp > 0 && timestamp <= now ? timestamp : 0;
+    }
+
+    private void sendHeartbeat(PluginConfig cfg, JsonObject data) {
+        if (active != cfg) return;
         HttpURLConnection connection = null;
         try {
-            URL url = new URL(HEARTBEAT_URL);
-            connection = (HttpURLConnection) url.openConnection();
+            File legacy = new File(plugin.getServer().getWorldContainer().getParentFile(), DREAMARK_DIR_NAME);
+            data.addProperty("uuid", serverId(Path.of(DREAMARK_DIR_NAME), legacy.toPath()));
+            if (cfg.isTelemetryExtended()) {
+                try {
+                    long installed = installedAt(plugin.getDataFolder().toPath());
+                    if (installed > 0) data.addProperty("installed_at", installed);
+                } catch (IOException | NumberFormatException e) {
+                    plugin.getLogger().fine("ArkBeacon installation time unavailable: " + e.getMessage());
+                }
+                ArkBeacon.addSystemInfo(data);
+            }
+            if (active != cfg) return;
+            connection = (HttpURLConnection) java.net.URI.create(HEARTBEAT_URL).toURL().openConnection();
+            connection.setInstanceFollowRedirects(false);
             connection.setRequestMethod("POST");
             connection.setRequestProperty("Content-Type", "application/json");
             connection.setRequestProperty("User-Agent", "MapArt/" + plugin.getDescription().getVersion());
-            connection.setConnectTimeout(plugin.getPluginConfig().getTelemetryConnectTimeoutMs());
-            connection.setReadTimeout(plugin.getPluginConfig().getTelemetryReadTimeoutMs());
+            connection.setConnectTimeout(cfg.getTelemetryConnectTimeoutMs());
+            connection.setReadTimeout(cfg.getTelemetryReadTimeoutMs());
             connection.setDoOutput(true);
 
-            String jsonBody = "{\"uuid\":\"" + serverUuid + "\"}";
-
+            String jsonBody = data.toString();
+            if (active != cfg) return;
             try (OutputStream os = connection.getOutputStream()) {
                 os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
                 os.flush();
             }
 
             int code = connection.getResponseCode();
-            if (code < 200 || code >= 400) {
-                // 非 2xx / 3xx 视为失败
+            if (code < 200 || code >= 300) {
                 logHeartbeatTransition("http_" + code,
                         new IOException("HTTP " + code));
                 return;
@@ -175,13 +199,10 @@ public class TelemetryManager {
      * 关闭遥测系统
      */
     public void shutdown() {
+        active = null;
         if (heartbeatTask != null) {
             try { heartbeatTask.cancel(); } catch (Exception ignored) {}
             heartbeatTask = null;
         }
-    }
-
-    public String getServerUuid() {
-        return serverUuid;
     }
 }

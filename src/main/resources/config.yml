@@ -33,6 +33,16 @@ async-processing: true
 # 最大并发任务数
 max-concurrent-tasks: 4
 
+# ArkBeacon 每 60 秒发送服务器 UUID，接收端可按来源 IP 判断地区。
+# enabled 设为 false 关闭全部遥测，执行 /mapart reload 生效。
+# extended 设为 false 仅发送 UUID。扩展数据包括安装时间、服务端与游戏版本、
+# 系统与硬件、性能、在线人数及插件名称和版本（最多 100 个）。
+telemetry:
+  enabled: true
+  extended: true
+  connect-timeout-ms: 5000
+  read-timeout-ms: 5000
+
 # Web 上传服务器配置
 web-server:
   enabled: true

@@ -169,7 +169,9 @@ Build output is at `target/MapArt-<version>.jar`. You can also download build ar
 
 ## Telemetry
 
-This plugin collects anonymous usage data to help improve the project. A unique UUID is generated on first launch and stored in `DreamArk/server-uuid.txt`. Heartbeat data is sent every 60 seconds to our telemetry server. No personal or server content data is collected.
+MapArt sends a heartbeat to `https://tlm.dreamark.club/api/heartbeat.php` every 60 seconds by default. Set `telemetry.enabled` to `false` in `plugins/MapArt/config.yml` and run `/mapart reload` to stop reporting. Set only `telemetry.extended` to `false` to send just the server UUID in the request body. ArkBeacon can infer the region from the source IP. Disabling reporting does not erase previously submitted data.
+
+The server UUID is stored in `DreamArk/server-uuid.txt`. Extended reporting defaults to on and includes the locally recorded installation time, server software and game versions, OS, architecture, runtime environment, CPU model, cores and load, system memory, JVM heap usage, TPS, MSPT, process uptime, online player count and up to 100 plugin names and versions. Unavailable metrics are omitted. Player names, player UUIDs and uploaded images are excluded.
 
 By using this plugin, you agree to our [Privacy Policy](https://www.dreamark.club/page.php?slug=privacy) and [Terms of Service](https://www.dreamark.club/page.php?slug=terms).
 

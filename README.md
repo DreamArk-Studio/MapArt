@@ -147,6 +147,12 @@ web-server:
 - 上传后文件保存位置：`plugins/MapArt/images/<玩家UUID>/`
 - 每个玩家只能看到和使用自己上传的图片
 
+## ArkBeacon 遥测
+
+默认每 60 秒向 `https://tlm.dreamark.club/api/heartbeat.php` 发送一次心跳。将 `plugins/MapArt/config.yml` 中的 `telemetry.enabled` 改为 `false`，执行 `/mapart reload` 即可关闭。仅将 `telemetry.extended` 改为 `false` 时，心跳正文只含服务器 UUID。接收端可根据来源 IP 判断地区，停止发送不会删除已上报的数据。
+
+服务器 UUID 保存在 `DreamArk/server-uuid.txt`。扩展上报默认开启，包含本地记录的安装时间、服务端和游戏版本、操作系统和架构、运行环境、CPU 型号与核心数及负载、系统内存与 JVM 已用堆内存、TPS、MSPT、进程运行时长、在线人数，以及最多 100 个插件的名称和版本。无法获取的指标会省略。不会发送玩家名称、玩家 UUID 或上传的图片。
+
 ## 权限
 
 | 权限节点 | 说明 | 默认 |

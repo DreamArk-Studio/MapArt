@@ -47,9 +47,6 @@ public final class MapArtPlugin extends JavaPlugin {
         hookManager = new HookManager(this);
         hookManager.tryHookAll();
 
-        telemetryManager = new TelemetryManager(this);
-        telemetryManager.init();
-
         VersionChecker versionChecker = new VersionChecker(this);
         FoliaScheduler.runDelayedAsync(this, 20L * 3, versionChecker::check);
 
@@ -70,6 +67,14 @@ public final class MapArtPlugin extends JavaPlugin {
      * /mapart reload 调用。
      */
     public synchronized boolean reloadMapArtConfig() {
+        boolean success = reloadServices();
+        // The upload listener may have rolled back the configuration.
+        if (telemetryManager == null) telemetryManager = new TelemetryManager(this);
+        telemetryManager.reload();
+        return success;
+    }
+
+    private boolean reloadServices() {
         PluginConfig previousConfig = config;
         MessageManager previousMessages = messageManager;
         reloadConfig();

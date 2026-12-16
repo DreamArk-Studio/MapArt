@@ -58,6 +58,7 @@ public class PluginConfig {
     private int versionCheckReadTimeoutMs;
 
     private boolean telemetryEnabled;
+    private boolean telemetryExtended;
     private int telemetryConnectTimeoutMs;
     private int telemetryReadTimeoutMs;
 
@@ -112,6 +113,7 @@ public class PluginConfig {
         plugin.getConfig().addDefault("version-check.read-timeout-ms", 5000);
 
         plugin.getConfig().addDefault("telemetry.enabled", true);
+        plugin.getConfig().addDefault("telemetry.extended", true);
         plugin.getConfig().addDefault("telemetry.connect-timeout-ms", 5000);
         plugin.getConfig().addDefault("telemetry.read-timeout-ms", 5000);
 
@@ -170,6 +172,7 @@ public class PluginConfig {
         this.versionCheckReadTimeoutMs = plugin.getConfig().getInt("version-check.read-timeout-ms", 5000);
 
         this.telemetryEnabled = plugin.getConfig().getBoolean("telemetry.enabled", true);
+        this.telemetryExtended = plugin.getConfig().getBoolean("telemetry.extended", true);
         this.telemetryConnectTimeoutMs = plugin.getConfig().getInt("telemetry.connect-timeout-ms", 5000);
         this.telemetryReadTimeoutMs = plugin.getConfig().getInt("telemetry.read-timeout-ms", 5000);
     }
@@ -345,6 +348,10 @@ public class PluginConfig {
 
     public boolean isTelemetryEnabled() {
         return telemetryEnabled;
+    }
+
+    public boolean isTelemetryExtended() {
+        return telemetryExtended;
     }
 
     public int getTelemetryConnectTimeoutMs() {
